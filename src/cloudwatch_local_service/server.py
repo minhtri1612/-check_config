@@ -1,0 +1,397 @@
+import os
+import sys
+import time
+from pathlib import Path
+from flask import Flask, request, jsonify
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from cloudwatch_local_service.routes.logs import logs_bp
+from cloudwatch_local_service.routes.groups import groups_bp
+from cloudwatch_local_service.routes.streams import streams_bp
+from cloudwatch_local_service.routes.query import query_bp
+from cloudwatch_local_service.routes.store import store_bp
+
+app = Flask(__name__)
+
+config_path = Path(os.getenv("CONFIG_PATH", "/app/config.yaml"))
+warehouse = None
+log_buffer = None
+
+try:
+    import yaml
+
+    with open(config_path, "r") as f:
+        config = yaml.safe_load(f)
+except Exception as e:
+    print(f"[Config] Failed to load: {e}")
+    config = {}
+
+buffer_config = config.get("buffer", {})
+buffer_max_size = buffer_config.get("max_size", 50000)
+buffer_flush_interval = buffer_config.get("flush_interval_seconds", 10)
+
+try:
+    from warehouse.warehouse import WarehouseManager
+    from cloudwatch_local_service.services.log_buffer import LogBuffer
+
+    warehouse = WarehouseManager(str(config_path))
+    warehouse.ensure_warehouse()
+    warehouse.start_maintenance()
+
+    log_buffer = LogBuffer(
+        max_size=buffer_max_size, flush_interval_seconds=buffer_flush_interval
+    )
+    log_buffer.set_warehouse(warehouse)
+    log_buffer.start()
+
+    stats = warehouse.get_stats()
+    print(
+        f"[Warehouse] Initialized: {warehouse.catalog_name} at {warehouse.warehouse_path}"
+    )
+    print(f"[Warehouse] Stats: {stats}")
+    print(
+        f"[Buffer] max_size={buffer_max_size}, flush_interval={buffer_flush_interval}s"
+    )
+except Exception as e:
+    print(f"[Warehouse] Failed to initialize: {e}")
+
+app.register_blueprint(logs_bp)
+app.register_blueprint(groups_bp)
+app.register_blueprint(streams_bp)
+app.register_blueprint(query_bp)
+app.register_blueprint(store_bp)
+
+
+@app.route("/", methods=["GET"])
+def health():
+    response = {"status": "ok", "service": "cloudwatch-logs-local"}
+    if log_buffer:
+        response["buffer"] = log_buffer.stats()
+    return jsonify(response)
+
+
+@app.route("/", methods=["GET", "POST", "PUT"])
+def handle_request():
+    print(f"\n{'=' * 60}")
+    print(f"[Request] Method: {request.method}")
+    print(f"[Request] Headers: {dict(request.headers)}")
+    print(f"[Request] Args: {dict(request.args)}")
+    if request.method == "POST":
+        try:
+            print(f"[Request] Body: {request.get_json(force=True)}")
+        except:
+            print(f"[Request] Body: (could not parse)")
+    print(f"{'=' * 60}\n")
+
+    amz_target = request.headers.get("X-Amz-Target", "")
+
+    if amz_target:
+        action = amz_target.split(".")[-1] if "." in amz_target else amz_target
+    else:
+        action = request.args.get("Action")
+        if not action and request.method == "POST":
+            data = request.get_json(force=True) or {}
+            action = data.get("Action")
+
+    if action == "DescribeLogGroups":
+        return describe_log_groups()
+    elif action == "DescribeLogStreams":
+        return describe_log_streams()
+    elif action == "GetLogEvents":
+        return get_log_events()
+    elif action == "PutLogEvents":
+        return put_log_events()
+    elif action == "FilterLogEvents":
+        return filter_log_events()
+    elif action == "StartQueryExecution":
+        return start_query_execution()
+    elif action == "StartQuery":
+        return start_query_execution()
+    elif action == "GetQueryResults":
+        return get_query_execution_results()
+    elif action == "GetQuery":
+        return get_query_execution_results()
+
+    if request.method == "POST":
+        data = request.get_json(force=True) or {}
+        if "logEvents" in data:
+            return put_log_events()
+        else:
+            return get_log_events()
+
+    if action == "GetLogEvents" or (not action and request.method == "GET"):
+        return get_log_events()
+    else:
+        return put_log_events()
+
+
+def get_warehouse():
+    return warehouse
+
+
+def describe_log_groups():
+    wh = get_warehouse()
+    if wh:
+        groups = wh.get_log_groups()
+        return jsonify({"logGroups": list(groups.values())})
+    return jsonify({"logGroups": []})
+
+
+def describe_log_streams():
+    if request.method == "POST":
+        data = request.get_json(force=True) or {}
+        log_group_name = data.get("logGroupName")
+    else:
+        log_group_name = request.args.get("logGroupName")
+
+    if not log_group_name:
+        return jsonify(
+            {"__type": "InvalidParameterException", "message": "Missing logGroupName"}
+        ), 400
+
+    wh = get_warehouse()
+    if wh:
+        streams = wh.get_log_streams(log_group_name)
+        return jsonify({"logStreams": streams})
+    return jsonify({"logStreams": []})
+
+
+def put_log_events():
+    from cloudwatch_local_service.services.log_store import log_store
+    import time
+
+    data = request.get_json(force=True)
+    log_group_name = data.get("logGroupName")
+    log_stream_name = data.get("logStreamName")
+    log_events = data.get("logEvents", [])
+
+    if not log_group_name or not log_stream_name:
+        return jsonify(
+            {
+                "__type": "InvalidParameterException",
+                "message": "Missing required parameters",
+            }
+        ), 400
+
+    key = f"{log_group_name}/{log_stream_name}"
+    ingestion_time = int(time.time() * 1000)
+
+    existing_token = request.headers.get("X-Amz-Sequence-Token")
+    expected_token = log_store.get_sequence_token(key)
+
+    if existing_token and existing_token != expected_token:
+        return jsonify(
+            {
+                "__type": "InvalidSequenceTokenException",
+                "message": "Sequence token is invalid",
+                "expectedSequenceToken": expected_token,
+            }
+        ), 400
+
+    new_sequence = log_store.add_log_group(
+        log_group_name, log_stream_name, log_events, ingestion_time
+    )
+    next_token = str(new_sequence)
+
+    if warehouse and log_buffer:
+        try:
+            warehouse_logs = [
+                {
+                    "logGroupName": log_group_name,
+                    "logStreamName": log_stream_name,
+                    "timestamp": event.get("timestamp") * 1000,
+                    "message": event.get("message"),
+                    "ingestionTime": ingestion_time * 1000,
+                    "sequenceToken": new_sequence,
+                }
+                for event in log_events
+            ]
+            log_buffer.add(warehouse_logs)
+        except Exception as e:
+            print(f"[Warehouse] Failed to buffer logs: {e}")
+
+    return jsonify(
+        {
+            "nextSequenceToken": next_token,
+            "rejectedLogEventsInfo": {
+                "tooOldLogEventEndIndex": [],
+                "tooNewLogEventStartIndex": [],
+                "matchedLogEventsNotInserted": [],
+            },
+        }
+    )
+
+
+def get_log_events():
+    if request.method == "POST":
+        data = request.get_json(force=True)
+        log_group_name = data.get("logGroupName")
+        log_stream_name = data.get("logStreamName")
+        start_time = data.get("startTime")
+        end_time = data.get("endTime")
+        limit = data.get("limit", 100)
+    else:
+        log_group_name = request.args.get("logGroupName")
+        log_stream_name = request.args.get("logStreamName")
+        start_time = request.args.get("startTime")
+        end_time = request.args.get("endTime")
+        limit = request.args.get("limit", 100)
+
+    if start_time:
+        start_time = int(start_time)
+    if end_time:
+        end_time = int(end_time)
+    if limit:
+        limit = int(limit)
+
+    if not log_group_name or not log_stream_name:
+        return jsonify(
+            {
+                "__type": "InvalidParameterException",
+                "message": "Missing required parameters",
+            }
+        ), 400
+
+    wh = get_warehouse()
+    if wh:
+        events = wh.get_logs(
+            log_group_name=log_group_name,
+            log_stream_name=log_stream_name,
+            start_time=start_time,
+            end_time=end_time,
+            limit=limit,
+        )
+    else:
+        events = []
+
+    return jsonify(
+        {
+            "events": [
+                {
+                    "timestamp": e["timestamp"],
+                    "message": e["message"],
+                    "ingestionTime": e["ingestionTime"],
+                }
+                for e in events
+            ],
+            "nextForwardToken": "end",
+            "nextBackwardToken": "end",
+        }
+    )
+
+
+def filter_log_events():
+    data = request.get_json(force=True) or {}
+    log_group_name = data.get("logGroupName")
+    log_stream_name_prefix = data.get("logStreamNamePrefix")
+    filter_pattern = data.get("filterPattern", "")
+    start_time = data.get("startTime")
+    end_time = data.get("endTime")
+    limit = data.get("limit", 100)
+
+    if start_time:
+        start_time = int(start_time)
+    if end_time:
+        end_time = int(end_time)
+
+    if not log_group_name:
+        return jsonify(
+            {
+                "__type": "InvalidParameterException",
+                "message": "Missing required parameters",
+            }
+        ), 400
+
+    wh = get_warehouse()
+    if wh:
+        events = wh.get_logs(
+            log_group_name=log_group_name,
+            start_time=start_time,
+            end_time=end_time,
+            limit=limit,
+        )
+    else:
+        events = []
+
+    if filter_pattern:
+        events = [
+            e for e in events if filter_pattern.lower() in e.get("message", "").lower()
+        ]
+
+    return jsonify(
+        {
+            "events": [
+                {
+                    "timestamp": e["timestamp"],
+                    "message": e["message"],
+                    "ingestionTime": e["ingestionTime"],
+                }
+                for e in events
+            ]
+        }
+    )
+
+
+def start_query_execution():
+    from cloudwatch_local_service.routes.query import execute_query_internal
+
+    data = request.get_json(force=True) or {}
+
+    # Handle both logGroupName (string) and logGroupNames (array from Grafana)
+    log_group_names = data.get("logGroupNames")
+    if log_group_names and isinstance(log_group_names, list):
+        log_group_name = log_group_names[0]
+    else:
+        log_group_name = data.get("logGroupName")
+
+    query_string = data.get("queryString", "")
+    start_time = data.get("startTime", int((time.time() - 3600) * 1000))
+    end_time = data.get("endTime", int(time.time() * 1000))
+
+    print(f"[Query] Using log_group_name: {log_group_name}")
+
+    return jsonify(
+        execute_query_internal(log_group_name, query_string, start_time, end_time)
+    )
+
+
+def get_query_execution_results():
+    from cloudwatch_local_service.routes.query import get_query_results_internal
+
+    data = request.get_json(force=True) or {}
+    query_id = data.get("queryId")
+    result = get_query_results_internal(query_id)
+    if "error" in result or result.get("__type") == "ResourceNotFoundException":
+        return jsonify(result), 400
+    return jsonify(result)
+
+
+@app.route("/flush", methods=["POST"])
+def flush_buffer():
+    if log_buffer:
+        count = log_buffer.flush()
+        return jsonify({"status": "ok", "flushed": count})
+    return jsonify({"status": "ok", "flushed": 0})
+
+
+@app.route("/buffer/stats", methods=["GET"])
+def buffer_stats():
+    if log_buffer:
+        return jsonify(log_buffer.stats())
+    return jsonify({"error": "buffer not initialized"})
+
+
+def shutdown():
+    print("[Server] Shutting down...")
+    if log_buffer:
+        print(f"[Server] Flushing buffer ({log_buffer.size()} logs)...")
+        log_buffer.stop()
+        print("[Server] Buffer flushed")
+
+
+if __name__ == "__main__":
+    import atexit
+
+    atexit.register(shutdown)
+    app.run(host="0.0.0.0", port=4588, debug=True)
